@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Akito AGI v4 - KI-Telefonassistent für Asterisk"""
+
+import sys
+import os
+import glob
+import signal
+import subprocess
+import logging
+import traceback
+import json
+from datetime import datetime
+import wave
+import openai
+import requests
+from piper.voice import PiperVoice
+
+# ─── KONFIGURATION ───────────────────────────
+from config import OPENAI_API_KEY, XAI_API_KEY, GROQ_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_CHAT_IDS
+CALL_COUNT_FILE  = "/var/lib/asterisk/akito_call_count.json"
+
+# ─── PIPER TTS (einmalig beim Start laden) ───
+PIPER_MODEL = "/home/alex/piper-voices/de_DE-kerstin-low.onnx"
+piper_voice = PiperVoice.load(PIPER_MODEL)
+
+# Einmalig erstellter OpenAI-Client (Singleton)
+openai_client = openai.OpenAI(api_key=OPENAI_API_KEY, timeout=15.0)
+xai_client    = openai.OpenAI(api_key=XAI_API_KEY, base_url="https://api.x.ai/v1", timeout=15.0)
+groq_client   = openai.OpenAI(api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1", timeout=15.0)
+
+BETRUG_KEYWORDS = [
+    "polizei", "staatsanwalt", "bank", "interpol", "geld",
+    "wertsachen", "überweisen", "behörde", "amtsgericht",
+    "euro", "bargeld", "überweisung", "konto"
+]
+
+CALLERS = {
+    "0834484300":  {"name": "Irmgard", "relation": "Mutter von Christine", "type": "family", "style": "sehr herzlich, warmherzig, familiär"},
+    "087124222":   {"name": "Barbara", "relation": "enge Freundin von Christine", "type": "close", "style": "sehr persönlich, vertraut, lebhaft"},
+    "03320323125": {"name": "Dieter",  "relation": "Vater von Alexander", "type": "family", "style": "herzlich, respektvoll, familiär warm"},
+    "03065497877": {"name": "Stefan",  "relation": "Bruder von Alexander", "type": "family", "style": "locker, herzlich, gerne mit Humor"},
+    "087131794":   {"name": "Ariane",  "relation": "Freundin und ehemalige Arbeitskollegin von Christine", "type": "close", "style": "freundlich, persönlich, nicht familiär"},
+}
+
+# ─── LOGGING ─────────────────────────────────
+logging.basicConfig(
+    filename="/var/log/asterisk/akito_agi.log",
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+log = logging.getLogger("akito")
+sys.stderr = open("/tmp/akito_error.log", "w")
+
+# ─── GLOBAL STATE (für Signal Handler) ───────
+g_transcript = []
+g_caller = {"name": "Unbekannt", "relation": "unbekannter Anrufer", "style": ""}
+g_caller_number = "Unbekannt"
+g_now = ""
+g_telegram_sent = False  # Verhindert doppeltes Senden
+
+
+# ─── AGI KLASSE ──────────────────────────────
+class AGI:
+    def __init__(self):
+        self.env = {}
+        self._read_env()
+
+    def _read_env(self):
+        while True:
+            line = sys.stdin.readline().strip()
+            if not line:
+                break
+            if ':' in line:
+                key, val = line.split(':', 1)
+                self.env[key.strip()] = val.strip()
+
+    def send(self, cmd):
+        sys.stdout.write(cmd + "\n")
+        sys.stdout.flush()
+        return sys.stdin.readline().strip()
+
+    def answer(self):
+        return self.send("ANSWER")
+
+    def hangup(self):
+        try:
+            return self.send("HANGUP")
+        except Exception:
+            pass
+
+    def stream_file(self, filename, escape=""):
+        return self.send(f'STREAM FILE "{filename}" "{escape}"')
+
+    def record_file(self, filename, fmt="wav", escape="#", timeout=30000, silence=3):
+        sys.stdout.write(f'RECORD FILE "{filename}" {fmt} "{escape}" {timeout} s={silence}\n')
+        sys.stdout.flush()
+        line = sys.stdin.readline()
+        if not line:
+            return "hangup"
+        return line.strip()
+
+
+# ─── HILFSFUNKTIONEN ─────────────────────────
+
+def lookup(number):
+    n = number.lstrip("+")
+    if n.startswith("49"):
+        n = "0" + n[2:]
+    return CALLERS.get(n, {
+        "name": "Unbekannt",
+        "relation": "unbekannter Anrufer",
+        "type": "unknown",
+        "style": "freundlich, professionell – frag nach Name und Anliegen"
+    })
+
+
+GREETING_UNBEKANNT = "Hallo, hier ist Akito, der digitale Assistent von Alexander und Christine Wolf. Wie kann ich Ihnen helfen?"
+
+def get_greeting(caller, call_count):
+    """Begrüßungstext direkt zurückgeben – kein LLM-Aufruf nötig."""
+    if caller["name"] == "Unbekannt":
+        return GREETING_UNBEKANNT
+    elif caller.get("type") in ["family", "close"]:
+        if call_count >= 3:
+            return f"Hallo {caller['name']}! Schön, dass du dich meldest. Wie geht's dir?"
+        else:
+            return f"Hallo {caller['name']}, hier ist Akito. Wie kann ich dir helfen?"
+    return "Hallo! Hier ist Akito. Wie kann ich Ihnen helfen?"
+
+
+def system_prompt(caller, number):
+    who = f"unbekannte Nummer ({number})" if caller["name"] == "Unbekannt" else f"{caller['name']} ({caller['relation']})"
+    return f"""Du bist Akito. Alexander und Christine sind gerade nicht da, du gehst kurz ans Telefon.
+
+Verhalte dich wie ein Mensch der kurz abnimmt – entspannt, direkt, ohne Servicesprache.
+Keine Floskeln wie "Wie kann ich helfen" oder "Verstanden, ich richte das aus".
+Nicht wiederholen was der Anrufer gerade gesagt hat.
+Eine Nachricht muss nicht vollständig sein – "sie weiß Bescheid" oder "kennt die Nummer" reicht völlig, einfach akzeptieren und verabschieden.
+
+Anrufer: {who}
+Ton: {caller['style']}
+
+Bei verdächtigen Anrufen (Polizei/Bank/Behörde + Geldforderungen): keine Bestätigung dass Wertsachen im Haus sind, kurz sagen dass zurückgerufen wird.
+
+Deutsch. Maximal 1-2 Sätze. Lieber zu kurz als zu lang."""
+
+
+def llm(messages):
+    r = groq_client.chat.completions.create(
+        model="llama-3.1-8b-instant", messages=messages, max_tokens=80, temperature=0.7
+    )
+    return r.choices[0].message.content.strip()
+
+
+def increment_call_count(number):
+    """Erhöhe Anrufzähler für diese Nummer."""
+    try:
+        if os.path.exists(CALL_COUNT_FILE):
+            with open(CALL_COUNT_FILE, "r") as f:
+                counts = json.load(f)
+        else:
+            counts = {}
+        
+        n = number.lstrip("+")
+        if n.startswith("49"):
+            n = "0" + n[2:]
+        
+        counts[n] = counts.get(n, 0) + 1
+        
+        with open(CALL_COUNT_FILE, "w") as f:
+            json.dump(counts, f, indent=2)
+        
+        return counts[n]
+    except Exception as e:
+        log.error(f"Call count error: {e}")
+        return 0
+
+
+def get_call_count(number):
+    """Hole Anrufzähler für diese Nummer."""
+    try:
+        if not os.path.exists(CALL_COUNT_FILE):
+            return 0
+        with open(CALL_COUNT_FILE, "r") as f:
+            counts = json.load(f)
+        n = number.lstrip("+")
+        if n.startswith("49"):
+            n = "0" + n[2:]
+        return counts.get(n, 0)
+    except Exception:
+        return 0
+
+
+def tts(text, path, speed=1.0):
+    tmp = path + ".tmp.wav"
+    with wave.open(tmp, "wb") as wf:
+        piper_voice.synthesize_wav(text, wf)
+    if speed != 1.0:
+        subprocess.run([
+            "ffmpeg", "-i", tmp,
+            "-filter:a", f"atempo={speed}",
+            "-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le",
+            path, "-y", "-loglevel", "error"
+        ])
+    else:
+        subprocess.run([
+            "ffmpeg", "-i", tmp,
+            "-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le",
+            path, "-y", "-loglevel", "error"
+        ])
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    log.info(f"TTS: {path} (speed={speed})")
+
+
+def transcribe(path):
+    with open(path, "rb") as f:
+        return groq_client.audio.transcriptions.create(
+            model="whisper-large-v3-turbo", file=f, language="de"
+        ).text.strip()
+
+
+def send_telegram(msg):
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"},
+            timeout=10
+        )
+        log.info("✅ Telegram" if r.ok else f"❌ Telegram: {r.text}")
+    except Exception as e:
+        log.error(f"Telegram: {e}")
+
+
+def send_summary_safe(transcript, caller, caller_number, now, reason=""):
+    """Telegram senden – verhindert Doppel-Versand."""
+    global g_telegram_sent
+    if g_telegram_sent:
+        log.info("Telegram bereits gesendet – überspringe")
+        return
+    if not transcript:
+        log.info("Kein Transkript – kein Telegram")
+        return
+
+    g_telegram_sent = True
+    log.info(f"📋 Erstelle Zusammenfassung ({reason})...")
+
+    try:
+        summary = llm([
+            {"role": "system", "content": "Kurze Zusammenfassung (2-3 Sätze) auf Deutsch. Anliegen? Handlungsbedarf?"},
+            {"role": "user", "content": "\n".join([t.replace("*", "") for t in transcript])}
+        ])
+    except Exception:
+        summary = "Keine Zusammenfassung verfügbar."
+    
+    # Betrugswarnung prüfen (für alle Fälle!)
+    transcript_text = " ".join(transcript).lower()
+    betrug_warning = "\n\n🚨 **BETRUGSWARNUNG** – Verdächtige Keywords erkannt!" if any(w in transcript_text for w in BETRUG_KEYWORDS) else ""
+    
+    note = f" _(Anrufer hat aufgelegt)_" if reason == "hangup" else ""
+    
+    send_telegram(
+        f"📞 *Anruf* – {now}{note}{betrug_warning}\n"
+        f"👤 *{caller['name']}* ({caller['relation']})\n"
+        f"📱 {caller_number}\n\n"
+        f"💬 *Gespräch:*\n" + "\n".join(transcript) +
+        f"\n\n📋 *Zusammenfassung:*\n{summary}"
+    )
+
+
+# ─── SIGNAL HANDLER (Backup für Process Kills) ───
+def sigterm_handler(signum, frame):
+    global g_telegram_sent
+    log.info(f"⚡ Signal {signum} – sende Telegram als Backup")
+    for i in range(5, 0, -1):
+        rec_path = f"/tmp/akito_rec_{i}.wav"
+        if os.path.exists(rec_path) and os.path.getsize(rec_path) > 1000:
+            try:
+                text = transcribe(rec_path)
+                if text:
+                    log.info(f"Gerettete Aufnahme: {text}")
+                    g_transcript.append(f"*{g_caller['name']}:* {text}")
+            except Exception as e:
+                log.error(f"STT Signal: {e}")
+            break
+    send_summary_safe(g_transcript, g_caller, g_caller_number, g_now, reason="hangup")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, sigterm_handler)
+signal.signal(signal.SIGHUP, sigterm_handler)
+
+
+# ─── HAUPTLOGIK ──────────────────────────────
+
+def main():
+    global g_transcript, g_caller, g_caller_number, g_now, g_telegram_sent
+    g_telegram_sent = False
+    log.info(f"🔄 g_telegram_sent reset to False")
+
+    agi = AGI()
+    caller_number = sys.argv[1] if len(sys.argv) > 1 else agi.env.get("agi_callerid", "Unbekannt")
+    log.info(f"📞 Anruf von: {caller_number}")
+
+    caller = lookup(caller_number)
+    tts_speed = 1.15 if caller["name"] != "Unbekannt" else 1.0
+    log.info(f"👤 {caller['name']}")
+
+    msgs = [{"role": "system", "content": system_prompt(caller, caller_number)}]
+    transcript = []
+    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+
+    # Global State updaten
+    g_caller_number = caller_number
+    g_caller = caller
+    g_now = now
+    g_transcript = transcript  # Gleiche Referenz – automatisch aktuell
+
+    # Alte WAVs bereinigen
+    for f in glob.glob("/tmp/akito_*.wav"):
+        try:
+            os.remove(f)
+        except Exception:
+            pass
+
+    # Anrufzähler erhöhen
+    call_count = increment_call_count(caller_number)
+    log.info(f"📊 Anrufzähler: {call_count}")
+
+    # Begrüßung generieren (während Klingeln)
+    log.info("🤖 Generiere Begrüßung...")
+    greeting = get_greeting(caller, call_count)
+    log.info(f"Akito: {greeting}")
+    msgs.append({"role": "assistant", "content": greeting})
+    transcript.append(f"*Akito:* {greeting}")
+    greeting_wav = "/tmp/akito_greeting"
+    tts(greeting, greeting_wav + ".wav", speed=tts_speed)
+
+    agi.answer()
+    agi.stream_file(greeting_wav)
+
+    try:
+        # Gesprächsrunden
+        for runde in range(1, 6):
+            log.info(f"── Runde {runde} ──")
+
+            rec_file = f"/tmp/akito_rec_{runde}"
+            result = agi.record_file(rec_file, fmt="wav", timeout=30000, silence=2)
+            log.info(f"Record result: {result}")
+
+            # Hangup erkannt → sofort Telegram
+            if result == "hangup":
+                log.info("Anrufer hat aufgelegt")
+                # Letzte Aufnahme noch retten falls vorhanden
+                rec_path = rec_file + ".wav"
+                if os.path.exists(rec_path) and os.path.getsize(rec_path) > 1000:
+                    try:
+                        text = transcribe(rec_path)
+                        if text:
+                            log.info(f"Letzte Aufnahme: {text}")
+                            transcript.append(f"*{caller['name']}:* {text}")
+                    except Exception as e:
+                        log.error(f"STT Hangup: {e}")
+                send_summary_safe(transcript, caller, caller_number, now, reason="hangup")
+                break
+
+            rec_path = rec_file + ".wav"
+            if not os.path.exists(rec_path) or os.path.getsize(rec_path) < 1000:
+                log.info("Keine Aufnahme – Ende")
+                break
+
+            try:
+                text = transcribe(rec_path)
+            except Exception as e:
+                log.error(f"STT: {e}")
+                break
+
+            if not text:
+                break
+
+            log.info(f"Anrufer: {text}")
+            transcript.append(f"*{caller['name']}:* {text}")
+
+            # Abschied?
+            bye = ["tschüss", "auf wiedersehen", "ciao", "bye", "machs gut", "wiederhören", "tschau"]
+            if any(w in text.lower() for w in bye):
+                farewell = llm(msgs + [
+                    {"role": "user", "content": text},
+                    {"role": "user", "content": "[Verabschiede dich herzlich]"}
+                ])
+                log.info(f"Akito: {farewell}")
+                transcript.append(f"*Akito:* {farewell}")
+                farewell_wav = "/tmp/akito_farewell"
+                tts(farewell, farewell_wav + ".wav", speed=tts_speed)
+                agi.stream_file(farewell_wav)
+                break
+
+            # Antwort
+            msgs.append({"role": "user", "content": text})
+            try:
+                reply = llm(msgs)
+            except Exception as e:
+                log.error(f"LLM: {e}")
+                break
+
+            log.info(f"Akito: {reply}")
+            msgs.append({"role": "assistant", "content": reply})
+            transcript.append(f"*Akito:* {reply}")
+
+            reply_wav = f"/tmp/akito_reply_{runde}"
+            tts(reply, reply_wav + ".wav", speed=tts_speed)
+            agi.stream_file(reply_wav)
+
+    finally:
+        # Telegram senden falls noch nicht geschehen
+        send_summary_safe(transcript, caller, caller_number, now)
+        agi.hangup()
+        log.info("✅ Fertig")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.stderr.flush()
